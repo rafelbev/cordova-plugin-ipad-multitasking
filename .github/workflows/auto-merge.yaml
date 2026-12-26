@@ -57,6 +57,7 @@ jobs:
       contents: write # merging writes to the base branch
       pull-requests: write # PR comments + merge
       checks: read # reading statusCheckRollup on private repos
+      statuses: read # commit statuses are part of statusCheckRollup
     steps:
       - name: Gate
         env:
@@ -157,7 +158,7 @@ jobs:
 
           # --- cheap gates first ------------------------------------------------
           pr=$(gh pr view "$pr_number" \
-            --json isDraft,mergeable,changedFiles,additions,deletions,statusCheckRollup)
+            --json isDraft,mergeable,changedFiles,additions,deletions)
           draft=$(jq -r '.isDraft' <<<"$pr")
           mergeable=$(jq -r '.mergeable' <<<"$pr")
           if [ "$draft" = "true" ]; then
@@ -206,45 +207,49 @@ jobs:
           fi
 
           # --- checks gate (bounded wait while pending) ---------------------------
-          classify_rollup() {
-            # The gate's own check runs are excluded: a previous gate run must
-            # not block the current one (self-blocking), and the current run is
-            # always "in progress" anyway.
+          # Checks are read via REST: gh's GraphQL statusCheckRollup query
+          # requests checkSuite.workflowRun fields the Actions token cannot
+          # read on private repos, which fails the whole query. The gate's own
+          # check runs are excluded by name (a previous gate run must not
+          # self-block the current one).
+          head_sha=$(jq -r '.pull_request.head.sha // empty' "$GITHUB_EVENT_PATH")
+          if [ -z "$head_sha" ]; then
+            head_sha=$(gh pr view "$pr_number" --json headRefOid --jq '.headRefOid')
+          fi
+
+          fetch_checks() {
+            {
+              gh api "repos/${GH_REPO}/commits/${head_sha}/check-runs?per_page=100" --paginate \
+                --jq '.check_runs[] | select((.name // "") | test("Auto-merge"; "i") | not)
+                      | {name: .name, state: (if .status == "completed" then .conclusion else .status end)}' 2>/dev/null || true
+              gh api "repos/${GH_REPO}/commits/${head_sha}/status" \
+                --jq '.statuses[] | select((.context // "") | test("Auto-merge"; "i") | not)
+                      | {name: .context, state: .state}' 2>/dev/null || true
+            } | jq -s '.'
+          }
+          classify_checks() {
             jq -r '
-              if length == 0 then "none"
+              [ .[] | select((.name // "") | test("Auto-merge"; "i") | not) ] as $filtered
+              | if ($filtered | length) == 0 then "none"
               else
-                [ .[] | select(
-                      (.__typename != "CheckRun")
-                      or ((.name // "") | test("Auto-merge"; "i") | not)
-                    ) ] as $filtered
-                | if ($filtered | length) == 0 then "none"
-                  else
-                    [ $filtered[] | if .__typename == "CheckRun" then (.conclusion // "IN_PROGRESS")
-                                    elif .__typename == "StatusContext" then .state
-                                    else "IN_PROGRESS" end ] as $s
-                    | if any($s[]; . == "FAILURE" or . == "CANCELLED" or . == "TIMED_OUT"
-                                 or . == "ACTION_REQUIRED" or . == "ERROR" or . == "STALE") then "red"
-                      elif any($s[]; . == "PENDING" or . == "IN_PROGRESS" or . == "QUEUED"
-                                 or . == "WAITING" or . == "REQUESTED" or . == "EXPECTED") then "pending"
-                      else "green"
-                      end
+                [ $filtered[].state ] as $s
+                | if any($s[]; . == "FAILURE" or . == "CANCELLED" or . == "TIMED_OUT"
+                             or . == "ACTION_REQUIRED" or . == "ERROR" or . == "STALE"
+                             or . == "failure" or . == "error") then "red"
+                  elif any($s[]; . == "PENDING" or . == "IN_PROGRESS" or . == "QUEUED"
+                             or . == "WAITING" or . == "REQUESTED" or . == "EXPECTED"
+                             or . == "pending" or . == "in_progress" or . == "queued"
+                             or . == "waiting" or . == "requested") then "pending"
+                  else "green"
                   end
               end' <<<"$1"
           }
-          fetch_rollup() {
-            gh pr view "$pr_number" --json statusCheckRollup \
-              --jq '.statusCheckRollup // []'
-          }
 
-          rollup=$(fetch_rollup)
-          state=$(classify_rollup "$rollup")
+          state=$(classify_checks "$(fetch_checks)")
           deadline=$(( SECONDS + WAIT_SECONDS ))
           while [ "$state" = "pending" ] && [ "$SECONDS" -lt "$deadline" ]; do
             sleep 20
-            if new_rollup=$(fetch_rollup 2>/dev/null); then
-              rollup="$new_rollup"
-              state=$(classify_rollup "$rollup")
-            fi
+            state=$(classify_checks "$(fetch_checks)")
           done
 
           if [ "$state" = "red" ]; then
