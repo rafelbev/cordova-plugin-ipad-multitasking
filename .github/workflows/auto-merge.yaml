@@ -1,0 +1,276 @@
+---
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+name: "Auto-merge"
+
+# Approval-label auto-merge.
+#
+# When the approval label (default: `auto-merge`) is added to a PR — or a PR
+# that already carries it gets a new push — this workflow enables GitHub's
+# native auto-merge, but only when BOTH gates hold:
+#
+#   1. every check on the PR is green (a PR with no checks counts as green);
+#      pending checks are waited for, up to 10 minutes.
+#   2. the change is judged low-risk: the diff is within the size caps and
+#      touches none of the high-risk paths below.
+#
+# Anything else gets a comment on the PR explaining why it was not queued.
+# Removing the approval label cancels a previously enabled auto-merge.
+#
+# Per-repo overrides live in `.github/auto-merge.yaml` on the default branch:
+#
+#   label: auto-merge     # approval label name
+#   method: squash        # squash | merge | rebase
+#   max_files: 25         # diff size caps that mark a change high-risk
+#   max_lines: 800
+#   deny_paths:           # bash globs (* matches /); replaces the defaults
+#     - ".github/workflows/*"
+#     - "*.sops.yaml"
+#
+# The workflow runs in the pull_request context and never checks out or
+# executes PR code — it only talks to the GitHub API with the job token.
+# Fork PRs get a read-only token and cannot be auto-merged by this workflow;
+# all repos here use same-repo branches, so that does not apply.
+
+on:
+  pull_request:
+    types: [labeled, unlabeled, synchronize]
+
+permissions: {}
+
+concurrency:
+  group: auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  auto-merge:
+    name: Auto-merge gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Gate
+        env:
+          GH_TOKEN: "***"
+          DEFAULT_LABEL: auto-merge
+          WAIT_SECONDS: "600"
+        run: |
+          set -euo pipefail
+
+          GH_REPO="${GITHUB_REPOSITORY:?}"
+          MARKER="<!-- auto-merge-gate -->"
+
+          event_action=$(jq -r '.action // empty' "$GITHUB_EVENT_PATH")
+          pr_number=$(jq -r '.pull_request.number // empty' "$GITHUB_EVENT_PATH")
+          if [ -z "$pr_number" ]; then
+            echo "::error::no pull_request in the event payload"
+            exit 1
+          fi
+
+          post_comment() {
+            local body="$1" comment_id=""
+            comment_id=$(gh api "repos/${GH_REPO}/issues/${pr_number}/comments?per_page=100" \
+              --jq "[.[] | select(.body | startswith(\"${MARKER}\")) | .id][0] // empty" \
+              2>/dev/null || true)
+            if [ -n "${comment_id}" ]; then
+              gh api -X PATCH "repos/${GH_REPO}/issues/comments/${comment_id}" \
+                --input - <<<"$(jq -n --arg body "$body" '{body: $body}')" >/dev/null
+            else
+              gh api -X POST "repos/${GH_REPO}/issues/${pr_number}/comments" \
+                --input - <<<"$(jq -n --arg body "$body" '{body: $body}')" >/dev/null
+            fi
+          }
+
+          # --- per-repo config (.github/auto-merge.yaml), with defaults -------
+          default_branch=$(gh repo view "$GH_REPO" --json defaultBranchRef \
+            --jq '.defaultBranchRef.name')
+
+          cfg_json=$( { gh api "repos/${GH_REPO}/contents/.github/auto-merge.yaml?ref=${default_branch}" \
+            --jq '.content' 2>/dev/null | base64 -d 2>/dev/null | python3 -c '
+          import json, sys
+          try:
+              import yaml
+              cfg = yaml.safe_load(sys.stdin) or {}
+          except Exception:
+              cfg = {}
+          if not isinstance(cfg, dict):
+              cfg = {}
+          print(json.dumps(cfg))
+          ' ; } || true)
+          [ -n "${cfg_json}" ] || cfg_json='{}'
+
+          label=$(jq -r '.label // empty' <<<"$cfg_json"); label="${label:-$DEFAULT_LABEL}"
+          method=$(jq -r '.method // "squash"' <<<"$cfg_json")
+          max_files=$(jq -r '.max_files // 25' <<<"$cfg_json")
+          max_lines=$(jq -r '.max_lines // 800' <<<"$cfg_json")
+          deny_paths=()
+          while IFS= read -r pattern; do
+            [ -n "$pattern" ] && deny_paths+=("$pattern")
+          done < <(jq -r '.deny_paths[]? // empty' <<<"$cfg_json")
+          if [ "${#deny_paths[@]}" -eq 0 ]; then
+            deny_paths=(
+              ".github/workflows/*"
+              ".github/auto-merge.yaml"
+              "*.sops.yaml"
+              "secrets/*"
+              "*/secrets/*"
+              "talos/*"
+              "bootstrap/*"
+              "Dockerfile*"
+              "*/Dockerfile*"
+              "db/migrations/*"
+              "*/migrations/*"
+            )
+          fi
+
+          # --- approval label presence ----------------------------------------
+          event_label=$(jq -r '.label.name // empty' "$GITHUB_EVENT_PATH")
+          if [ "$event_action" = "labeled" ]; then
+            if [ "$event_label" != "$label" ]; then
+              echo "Label '${event_label}' is not the approval label '${label}' - nothing to do."
+              exit 0
+            fi
+          elif [ "$event_action" = "unlabeled" ]; then
+            if [ "$event_label" = "$label" ]; then
+              echo "Approval label removed - cancelling any enabled auto-merge."
+              gh pr merge "$pr_number" --disable-auto 2>/dev/null || true
+            fi
+            exit 0
+          else
+            # synchronize: only act when the approval label is on the PR
+            has_label=$(gh pr view "$pr_number" --json labels --jq '.labels | map(.name)' \
+              | jq -r --arg L "$label" 'index($L) != null')
+            if [ "$has_label" != "true" ]; then
+              echo "Approval label not present - nothing to do."
+              exit 0
+            fi
+          fi
+
+          # --- cheap gates first ------------------------------------------------
+          pr=$(gh pr view "$pr_number" \
+            --json isDraft,mergeable,changedFiles,additions,deletions,statusCheckRollup)
+          draft=$(jq -r '.isDraft' <<<"$pr")
+          mergeable=$(jq -r '.mergeable' <<<"$pr")
+          if [ "$draft" = "true" ]; then
+            post_comment "${MARKER}
+          **Auto-merge:** not queued - this PR is still a draft. It will be
+          queued automatically once it is marked ready and carries the approval
+          label."
+            exit 0
+          fi
+          if [ "$mergeable" = "CONFLICTING" ]; then
+            post_comment "${MARKER}
+          **Auto-merge:** not queued - the PR has merge conflicts. Resolve them,
+          then push or re-add the approval label."
+            exit 0
+          fi
+
+          # --- risk gate ---------------------------------------------------------
+          changed_files=$(jq -r '.changedFiles' <<<"$pr")
+          changed_lines=$(( $(jq -r '.additions' <<<"$pr") + $(jq -r '.deletions' <<<"$pr") ))
+          risk_reasons=()
+          if [ "$changed_files" -gt "$max_files" ]; then
+            risk_reasons+=("diff touches ${changed_files} files (max ${max_files})")
+          fi
+          if [ "$changed_lines" -gt "$max_lines" ]; then
+            risk_reasons+=("diff changes ${changed_lines} lines (max ${max_lines})")
+          fi
+          files=$(gh api "repos/${GH_REPO}/pulls/${pr_number}/files?per_page=100" \
+            --paginate --jq '.[].filename')
+          while IFS= read -r filename; do
+            [ -n "$filename" ] || continue
+            for pattern in "${deny_paths[@]}"; do
+              # shellcheck disable=SC2053
+              if [[ "$filename" == $pattern ]]; then
+                risk_reasons+=("touches high-risk path '${filename}' (pattern '${pattern}')")
+                break
+              fi
+            done
+          done <<<"$files"
+          if [ "${#risk_reasons[@]}" -gt 0 ]; then
+            post_comment "${MARKER}
+          **Auto-merge:** not queued - the change is judged high-risk:
+          $(printf -- '- %s\n' "${risk_reasons[@]}")
+          Merge it manually if the risk is acceptable, or tune
+          \`.github/auto-merge.yaml\` in this repo."
+            exit 0
+          fi
+
+          # --- checks gate (bounded wait while pending) ---------------------------
+          classify_rollup() {
+            jq -r '
+              if length == 0 then "none"
+              else
+                [ .[] | if .__typename == "CheckRun" then (.conclusion // "IN_PROGRESS")
+                        elif .__typename == "StatusContext" then .state
+                        else "IN_PROGRESS" end ] as $s
+                | if any($s[]; . == "FAILURE" or . == "CANCELLED" or . == "TIMED_OUT"
+                             or . == "ACTION_REQUIRED" or . == "ERROR" or . == "STALE") then "red"
+                  elif any($s[]; . == "PENDING" or . == "IN_PROGRESS" or . == "QUEUED"
+                             or . == "WAITING" or . == "REQUESTED" or . == "EXPECTED") then "pending"
+                  else "green"
+                  end
+              end' <<<"$1"
+          }
+          fetch_rollup() {
+            gh pr view "$pr_number" --json statusCheckRollup \
+              --jq '.statusCheckRollup // []'
+          }
+
+          rollup=$(fetch_rollup)
+          state=$(classify_rollup "$rollup")
+          deadline=$(( SECONDS + WAIT_SECONDS ))
+          while [ "$state" = "pending" ] && [ "$SECONDS" -lt "$deadline" ]; do
+            sleep 20
+            if new_rollup=$(fetch_rollup 2>/dev/null); then
+              rollup="$new_rollup"
+              state=$(classify_rollup "$rollup")
+            fi
+          done
+
+          if [ "$state" = "red" ]; then
+            post_comment "${MARKER}
+          **Auto-merge:** not queued - PR checks are failing. Fix them, then
+          push or re-add the approval label."
+            gh pr merge "$pr_number" --disable-auto 2>/dev/null || true
+            exit 0
+          fi
+          if [ "$state" = "pending" ]; then
+            post_comment "${MARKER}
+          **Auto-merge:** not queued - checks were still running after
+          $(( WAIT_SECONDS / 60 )) minutes. Re-add the approval label once
+          they finish."
+            gh pr merge "$pr_number" --disable-auto 2>/dev/null || true
+            exit 0
+          fi
+
+          # --- enable native auto-merge ------------------------------------------
+          merge_ok=false
+          merge_msg=""
+          tried=()
+          for candidate in "$method" squash merge rebase; do
+            skip=false
+            for t in "${tried[@]}"; do
+              [ "$t" = "$candidate" ] && skip=true
+            done
+            if $skip; then continue; fi
+            tried+=("$candidate")
+            if merge_msg=$(gh pr merge --auto --"$candidate" "$pr_number" 2>&1); then
+              merge_ok=true
+              method="$candidate"
+              break
+            fi
+          done
+          if ! $merge_ok; then
+            echo "::error::could not enable auto-merge: ${merge_msg}"
+            post_comment "${MARKER}
+          **Auto-merge:** could not be enabled: ${merge_msg}"
+            exit 1
+          fi
+
+          post_comment "${MARKER}
+          **Auto-merge:** queued - all checks green and the change is low-risk
+          (method: ${method}). GitHub merges as soon as the branch requirements
+          are met."
+          echo "Auto-merge enabled (${method}) for PR #${pr_number}."
