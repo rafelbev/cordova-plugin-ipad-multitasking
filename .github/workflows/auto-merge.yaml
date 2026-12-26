@@ -245,32 +245,55 @@ jobs:
             exit 0
           fi
 
-          # --- enable native auto-merge ------------------------------------------
+          # --- merge: native auto-merge, direct-merge fallback -------------------
+          # Native auto-merge needs the repo's "Allow auto-merge" setting, which
+          # GitHub gates behind Pro on private repos — there it cannot be enabled
+          # and `--auto` always fails. The gates above already verified green
+          # checks and low risk, so a direct merge is the same approved outcome
+          # on those repos (they cannot have required checks either).
           merge_ok=false
           merge_msg=""
           tried=()
-          for candidate in "$method" squash merge rebase; do
-            skip=false
-            for t in "${tried[@]}"; do
-              [ "$t" = "$candidate" ] && skip=true
+          try_merge() {
+            local candidate t skip
+            for candidate in "$method" squash merge rebase; do
+              skip=false
+              for t in "${tried[@]}"; do
+                [ "$t" = "$candidate" ] && skip=true
+              done
+              if $skip; then continue; fi
+              tried+=("$candidate")
+              if merge_msg=$(gh pr merge "$pr_number" "$@" --"$candidate" 2>&1); then
+                merge_ok=true
+                method="$candidate"
+                return 0
+              fi
             done
-            if $skip; then continue; fi
-            tried+=("$candidate")
-            if merge_msg=$(gh pr merge --auto --"$candidate" "$pr_number" 2>&1); then
-              merge_ok=true
-              method="$candidate"
-              break
-            fi
-          done
+            return 1
+          }
+          direct=false
+          if ! try_merge --auto; then
+            direct=true
+            tried=()
+            try_merge || true
+          fi
           if ! $merge_ok; then
-            echo "::error::could not enable auto-merge: ${merge_msg}"
+            echo "::error::could not merge PR: ${merge_msg}"
             post_comment "${MARKER}
-          **Auto-merge:** could not be enabled: ${merge_msg}"
+          **Auto-merge:** the PR could not be merged: ${merge_msg}"
             exit 1
           fi
 
-          post_comment "${MARKER}
+          if $direct; then
+            post_comment "${MARKER}
+          **Auto-merge:** merged - all checks green and the change is low-risk
+          (method: ${method}). Direct merge: native auto-merge is unavailable
+          on this repo."
+            echo "Merged (${method}) for PR #${pr_number}."
+          else
+            post_comment "${MARKER}
           **Auto-merge:** queued - all checks green and the change is low-risk
           (method: ${method}). GitHub merges as soon as the branch requirements
           are met."
-          echo "Auto-merge enabled (${method}) for PR #${pr_number}."
+            echo "Auto-merge enabled (${method}) for PR #${pr_number}."
+          fi
