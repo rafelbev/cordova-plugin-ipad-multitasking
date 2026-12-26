@@ -52,12 +52,15 @@ jobs:
     steps:
       - name: Gate
         env:
-          # gh reads the runner-provided GITHUB_TOKEN automatically - no
-          # token expression here, so the file survives copy/masking intact.
           DEFAULT_LABEL: auto-merge
           WAIT_SECONDS: "600"
         run: |
           set -euo pipefail
+
+          # gh needs GH_TOKEN; derive it from the runner-provided GITHUB_TOKEN
+          # so the workflow file carries no token expression (those get masked
+          # to *** when the file passes through editing tools).
+          export GH_TOKEN="${GITHUB_TOKEN:?}"
 
           GH_REPO="${GITHUB_REPOSITORY:?}"
           MARKER="<!-- auto-merge-gate -->"
