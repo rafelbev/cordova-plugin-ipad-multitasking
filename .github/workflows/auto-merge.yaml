@@ -60,7 +60,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          GH_REPO="${GITHUB_REPOSITORY:?}"
+          export GH_REPO="${GITHUB_REPOSITORY:?}"
           MARKER="<!-- auto-merge-gate -->"
 
           event_action=$(jq -r '.action // empty' "$GITHUB_EVENT_PATH")
@@ -265,7 +265,7 @@ jobs:
               done
               if $skip; then continue; fi
               tried+=("$candidate")
-              if merge_msg=$(gh pr merge "$pr_number" "$@" --"$candidate" 2>&1); then
+              if merge_msg=$(gh pr merge "$pr_number" --repo "$GH_REPO" "$@" --"$candidate" 2>&1); then
                 merge_ok=true
                 method="$candidate"
                 return 0
