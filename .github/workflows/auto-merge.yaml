@@ -5,16 +5,22 @@ name: "Auto-merge"
 # Approval-label auto-merge.
 #
 # When the approval label (default: `auto-merge`) is added to a PR — or a PR
-# that already carries it gets a new push — this workflow enables GitHub's
-# native auto-merge, but only when BOTH gates hold:
+# that already carries it gets a new push — this workflow merges the PR, but
+# only when BOTH gates hold:
 #
 #   1. every check on the PR is green (a PR with no checks counts as green);
 #      pending checks are waited for, up to 10 minutes.
 #   2. the change is judged low-risk: the diff is within the size caps and
 #      touches none of the high-risk paths below.
 #
-# Anything else gets a comment on the PR explaining why it was not queued.
-# Removing the approval label cancels a previously enabled auto-merge.
+# Anything else gets a comment on the PR explaining why it was not merged.
+#
+# The merge itself uses the REST merge endpoint: the Actions token cannot use
+# GraphQL mergePullRequest / enablePullRequestAutoMerge ("Resource not
+# accessible by integration"), so there is no queued native auto-merge — the
+# PR is merged immediately once the gates pass, which is the same approved
+# outcome (these repos have no required-check gating beyond what the gate
+# already verified).
 #
 # Per-repo overrides live in `.github/auto-merge.yaml` on the default branch:
 #
@@ -28,8 +34,8 @@ name: "Auto-merge"
 #
 # The workflow runs in the pull_request context and never checks out or
 # executes PR code — it only talks to the GitHub API with the job token.
-# Fork PRs get a read-only token and cannot be auto-merged by this workflow;
-# all repos here use same-repo branches, so that does not apply.
+# Fork PRs get a read-only token and fail visibly if labeled; all repos here
+# use same-repo branches, so that does not apply.
 
 on:
   pull_request:
@@ -134,10 +140,8 @@ jobs:
               exit 0
             fi
           elif [ "$event_action" = "unlabeled" ]; then
-            if [ "$event_label" = "$label" ]; then
-              echo "Approval label removed - cancelling any enabled auto-merge."
-              gh pr merge "$pr_number" --disable-auto 2>/dev/null || true
-            fi
+            # Nothing to cancel: the PR is merged immediately once the label is
+            # present and the gates pass, so no auto-merge is ever left pending.
             exit 0
           else
             # synchronize: only act when the approval label is on the PR
@@ -156,14 +160,14 @@ jobs:
           mergeable=$(jq -r '.mergeable' <<<"$pr")
           if [ "$draft" = "true" ]; then
             post_comment "${MARKER}
-          **Auto-merge:** not queued - this PR is still a draft. It will be
-          queued automatically once it is marked ready and carries the approval
+          **Auto-merge:** not merged - this PR is still a draft. It will be
+          merged automatically once it is marked ready and carries the approval
           label."
             exit 0
           fi
           if [ "$mergeable" = "CONFLICTING" ]; then
             post_comment "${MARKER}
-          **Auto-merge:** not queued - the PR has merge conflicts. Resolve them,
+          **Auto-merge:** not merged - the PR has merge conflicts. Resolve them,
           then push or re-add the approval label."
             exit 0
           fi
@@ -192,7 +196,7 @@ jobs:
           done <<<"$files"
           if [ "${#risk_reasons[@]}" -gt 0 ]; then
             post_comment "${MARKER}
-          **Auto-merge:** not queued - the change is judged high-risk:
+          **Auto-merge:** not merged - the change is judged high-risk:
           $(printf -- '- %s\n' "${risk_reasons[@]}")
           Merge it manually if the risk is acceptable, or tune
           \`.github/auto-merge.yaml\` in this repo."
@@ -233,52 +237,41 @@ jobs:
 
           if [ "$state" = "red" ]; then
             post_comment "${MARKER}
-          **Auto-merge:** not queued - PR checks are failing. Fix them, then
+          **Auto-merge:** not merged - PR checks are failing. Fix them, then
           push or re-add the approval label."
-            gh pr merge "$pr_number" --disable-auto 2>/dev/null || true
             exit 0
           fi
           if [ "$state" = "pending" ]; then
             post_comment "${MARKER}
-          **Auto-merge:** not queued - checks were still running after
+          **Auto-merge:** not merged - checks were still running after
           $(( WAIT_SECONDS / 60 )) minutes. Re-add the approval label once
           they finish."
-            gh pr merge "$pr_number" --disable-auto 2>/dev/null || true
             exit 0
           fi
 
-          # --- merge: native auto-merge, direct-merge fallback -------------------
-          # Native auto-merge needs the repo's "Allow auto-merge" setting, which
-          # GitHub gates behind Pro on private repos — there it cannot be enabled
-          # and `--auto` always fails. The gates above already verified green
-          # checks and low risk, so a direct merge is the same approved outcome
-          # on those repos (they cannot have required checks either).
+          # --- merge via REST -----------------------------------------------------
+          # GraphQL mergePullRequest is not accessible to the Actions token;
+          # REST PUT /pulls/{n}/merge works with pull-requests: write. The
+          # gates above already verified green checks and low risk, so this
+          # merge IS the approved outcome. Method fallbacks cover repos with
+          # restricted merge methods (e.g. squash disabled).
           merge_ok=false
           merge_msg=""
           tried=()
-          try_merge() {
-            local candidate t skip
-            for candidate in "$method" squash merge rebase; do
-              skip=false
-              for t in "${tried[@]}"; do
-                [ "$t" = "$candidate" ] && skip=true
-              done
-              if $skip; then continue; fi
-              tried+=("$candidate")
-              if merge_msg=$(gh pr merge "$pr_number" --repo "$GH_REPO" "$@" --"$candidate" 2>&1); then
-                merge_ok=true
-                method="$candidate"
-                return 0
-              fi
+          for candidate in "$method" squash merge rebase; do
+            skip=false
+            for t in "${tried[@]}"; do
+              [ "$t" = "$candidate" ] && skip=true
             done
-            return 1
-          }
-          direct=false
-          if ! try_merge --auto; then
-            direct=true
-            tried=()
-            try_merge || true
-          fi
+            if $skip; then continue; fi
+            tried+=("$candidate")
+            if merge_msg=$(gh api -X PUT "repos/${GH_REPO}/pulls/${pr_number}/merge" \
+                -f merge_method="$candidate" 2>&1); then
+              merge_ok=true
+              method="$candidate"
+              break
+            fi
+          done
           if ! $merge_ok; then
             echo "::error::could not merge PR: ${merge_msg}"
             post_comment "${MARKER}
@@ -286,16 +279,7 @@ jobs:
             exit 1
           fi
 
-          if $direct; then
-            post_comment "${MARKER}
+          post_comment "${MARKER}
           **Auto-merge:** merged - all checks green and the change is low-risk
-          (method: ${method}). Direct merge: native auto-merge is unavailable
-          on this repo."
-            echo "Merged (${method}) for PR #${pr_number}."
-          else
-            post_comment "${MARKER}
-          **Auto-merge:** queued - all checks green and the change is low-risk
-          (method: ${method}). GitHub merges as soon as the branch requirements
-          are met."
-            echo "Auto-merge enabled (${method}) for PR #${pr_number}."
-          fi
+          (method: ${method})."
+          echo "Merged (${method}) for PR #${pr_number}."
