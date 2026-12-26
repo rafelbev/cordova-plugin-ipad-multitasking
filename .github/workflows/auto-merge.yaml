@@ -52,7 +52,8 @@ jobs:
     steps:
       - name: Gate
         env:
-          GH_TOKEN: "***"
+          # gh reads the runner-provided GITHUB_TOKEN automatically - no
+          # token expression here, so the file survives copy/masking intact.
           DEFAULT_LABEL: auto-merge
           WAIT_SECONDS: "600"
         run: |
