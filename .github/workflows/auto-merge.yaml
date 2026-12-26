@@ -56,6 +56,7 @@ jobs:
     permissions:
       contents: write # merging writes to the base branch
       pull-requests: write # PR comments + merge
+      checks: read # reading statusCheckRollup on private repos
     steps:
       - name: Gate
         env:
@@ -206,17 +207,27 @@ jobs:
 
           # --- checks gate (bounded wait while pending) ---------------------------
           classify_rollup() {
+            # The gate's own check runs are excluded: a previous gate run must
+            # not block the current one (self-blocking), and the current run is
+            # always "in progress" anyway.
             jq -r '
               if length == 0 then "none"
               else
-                [ .[] | if .__typename == "CheckRun" then (.conclusion // "IN_PROGRESS")
-                        elif .__typename == "StatusContext" then .state
-                        else "IN_PROGRESS" end ] as $s
-                | if any($s[]; . == "FAILURE" or . == "CANCELLED" or . == "TIMED_OUT"
-                             or . == "ACTION_REQUIRED" or . == "ERROR" or . == "STALE") then "red"
-                  elif any($s[]; . == "PENDING" or . == "IN_PROGRESS" or . == "QUEUED"
-                             or . == "WAITING" or . == "REQUESTED" or . == "EXPECTED") then "pending"
-                  else "green"
+                [ .[] | select(
+                      (.__typename != "CheckRun")
+                      or ((.name // "") | test("Auto-merge"; "i") | not)
+                    ) ] as $filtered
+                | if ($filtered | length) == 0 then "none"
+                  else
+                    [ $filtered[] | if .__typename == "CheckRun" then (.conclusion // "IN_PROGRESS")
+                                    elif .__typename == "StatusContext" then .state
+                                    else "IN_PROGRESS" end ] as $s
+                    | if any($s[]; . == "FAILURE" or . == "CANCELLED" or . == "TIMED_OUT"
+                                 or . == "ACTION_REQUIRED" or . == "ERROR" or . == "STALE") then "red"
+                      elif any($s[]; . == "PENDING" or . == "IN_PROGRESS" or . == "QUEUED"
+                                 or . == "WAITING" or . == "REQUESTED" or . == "EXPECTED") then "pending"
+                      else "green"
+                      end
                   end
               end' <<<"$1"
           }
